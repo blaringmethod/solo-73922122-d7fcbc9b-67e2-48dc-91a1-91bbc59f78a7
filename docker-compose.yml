@@ -1,0 +1,9 @@
+services:
+  api:
+    build: .
+    image: blind-tasting-redispatch:latest
+    ports:
+      - "8000:8000"
+    environment:
+      PYTHONUNBUFFERED: "1"
+    restart: unless-stopped
