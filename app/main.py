@@ -1,4 +1,20 @@
-"""FastAPI application: POST /plan returns the redispatch sheet."""
+"""FastAPI application: POST /plan returns the redispatch sheet.
+
+Two solve lanes share nothing but the request models:
+
+* the **fast lane** handles requests whose first round is already fully
+  poured -- only the round-2 odd slots are left to assign;
+* the **regular lane** runs the exact DP over both rounds.
+
+Each lane runs at most one solve at a time in its own single-worker
+executor.  Because the queues are separate, a fast request never waits behind
+a regular solve that is running or queued.
+"""
+import asyncio
+import atexit
+import threading
+from concurrent.futures import ThreadPoolExecutor
+
 from fastapi import FastAPI
 from fastapi.responses import RedirectResponse
 
@@ -9,7 +25,30 @@ from .models import (
     RoundPlan,
     RoundUsage,
 )
-from .solver import ReviewerCtx, solve
+from .solver import ReviewerCtx, Result, round1_is_full, solve, solve_fast
+
+# One worker each: the executor queue enforces "at most one solve per lane",
+# and the two lanes never block each other.  ``_executor`` is guarded because
+# it may be called by several requests at once; ``dict.setdefault`` would still
+# be atomic but would build (and leak) a pool per racing call.
+_executor_lock = threading.Lock()
+_executors: dict[str, ThreadPoolExecutor] = {}
+
+
+def _executor(lane: str) -> ThreadPoolExecutor:
+    with _executor_lock:
+        pool = _executors.get(lane)
+        if pool is None:
+            pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"plan-{lane}")
+            _executors[lane] = pool
+        return pool
+
+
+@atexit.register
+def _shutdown_executors() -> None:
+    for pool in _executors.values():
+        pool.shutdown(wait=False, cancel_futures=True)
+
 
 app = FastAPI(
     title="盲评配盘改配服务",
@@ -22,9 +61,12 @@ app = FastAPI(
         "- 已装盘照实保留，只有空位可以再倒；\n"
         "- 每轮倒出的 A/B 杯数不超过该轮余茶。\n\n"
         "**目标**：未装盘盘面与原单杯序不同的盘数最少；并列时再让改动杯数最少。\n\n"
+        "**快算**：首轮所有杯位都已装好时，首轮照常核对异款杯位分布，"
+        "第二轮只按每人必须换的异款茶与实际空位分配异款杯位并核对余茶；"
+        "结果与常规求解一致。\n\n"
         "杯位用 0/1/2 表示左/中/右。不可行时返回 `feasible=false` 与原因。"
     ),
-    version="1.0.0",
+    version="1.1.0",
 )
 
 
@@ -46,13 +88,7 @@ def _to_ctx(rv) -> ReviewerCtx:
     )
 
 
-@app.post("/plan", response_model=PlanResponse)
-def plan(req: PlanRequest) -> PlanResponse:
-    result = solve(
-        [_to_ctx(rv) for rv in req.reviewers],
-        [{"A": r.A, "B": r.B} for r in req.remaining],
-    )
-
+def _format(req: PlanRequest, result: Result) -> PlanResponse:
     if not result.feasible:
         return PlanResponse(
             feasible=False,
@@ -99,3 +135,19 @@ def plan(req: PlanRequest) -> PlanResponse:
         changed_poured_cups=result.changed_cups,
         kept_placed_cups=result.kept_placed,
     )
+
+
+@app.post("/plan", response_model=PlanResponse)
+async def plan(req: PlanRequest) -> PlanResponse:
+    ctxs = [_to_ctx(rv) for rv in req.reviewers]
+    remaining = [{"A": r.A, "B": r.B} for r in req.remaining]
+
+    # Route by whether the first round still has empty cups.  The two lanes
+    # have independent single-worker queues, so a fast request never waits
+    # behind a regular solve that is running or queued.
+    fast = round1_is_full(ctxs)
+    pool = _executor("fast" if fast else "regular")
+    fn = solve_fast if fast else solve
+    loop = asyncio.get_running_loop()
+    result = await loop.run_in_executor(pool, fn, ctxs, remaining)
+    return _format(req, result)

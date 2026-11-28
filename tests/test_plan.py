@@ -12,7 +12,17 @@ from fastapi.testclient import TestClient
 
 from app.main import app
 from app.models import PlanRequest
-from app.solver import A, B, ReviewerCtx, SLOTS, _assign, _tray_cost, other, solve
+from app.solver import (
+    A,
+    B,
+    ReviewerCtx,
+    SLOTS,
+    _assign,
+    _tray_cost,
+    other,
+    solve,
+    solve_fast,
+)
 
 client = TestClient(app)
 
@@ -343,3 +353,269 @@ def test_docs_available():
     assert client.get("/docs").status_code == 200
     assert client.get("/openapi.json").status_code == 200
     assert client.get("/health").json() == {"status": "ok"}
+
+
+# --------------------------------------------------------------------------
+# fast lane: first round already fully poured
+# --------------------------------------------------------------------------
+def fast_fixture():
+    """Six reviewers whose round-1 trays are complete and balanced, with
+    round-2 odd teas forced to switch; round-2 originals are already legal."""
+    odd1 = ["A", "B", "A", "B", "A", "B"]
+    rows = []
+    for i, o1 in enumerate(odd1):
+        s1 = i % 3
+        p1 = _assign(o1, s1)
+        o2 = other(o1)
+        rows.append((p1, _assign(o2, (s1 + 1) % 3)))
+    return rows
+
+
+def fast_body(rows, rem, placed2=None):
+    return {
+        "remaining": rem,
+        "reviewers": [
+            {
+                "name": f"R{i + 1}",
+                "original": [list(o1), list(o2)],
+                "placed": [
+                    list(o1),
+                    [None, None, None]
+                    if placed2 is None or placed2[i] is None
+                    else list(placed2[i]),
+                ],
+            }
+            for i, (o1, o2) in enumerate(rows)
+        ],
+    }
+
+
+def ctxs_from_body(body):
+    return [
+        ReviewerCtx(
+            rv["name"],
+            (tuple(rv["original"][0]), tuple(rv["original"][1])),
+            (tuple(rv["placed"][0]), tuple(rv["placed"][1])),
+        )
+        for rv in body["reviewers"]
+    ]
+
+
+def test_fast_lane_serves_full_first_round():
+    rows = fast_fixture()
+    body = fast_body(rows, [{"A": 0, "B": 0}, {"A": 9, "B": 9}])
+    data = client.post("/plan", json=body).json()
+    assert data["feasible"], data["message"]
+    check_plan_shape(data)
+    verify_usage(data)
+    assert data["usage"][0]["poured_A"] == 0
+    assert data["usage"][0]["poured_B"] == 0
+    assert data["kept_placed_cups"] == 18
+    # round 1 is reported exactly as it was poured
+    for rv in data["reviewers"]:
+        assert rv["rounds"][0]["order"] == rv["placed"][0]
+    assert data["changed_trays"] == 0
+
+
+def _fast_random_case(rng):
+    n = rng.choice((6, 9, 12))
+    slots = [i % 3 for i in range(n)]
+    rng.shuffle(slots)
+    teas = ["A"] * (n // 2) + ["B"] * (n - n // 2)
+    rng.shuffle(teas)
+    ctxs = []
+    for i in range(n):
+        s1 = slots[i]
+        o1 = teas[i]
+        p1 = _assign(o1, s1)
+        o2 = other(o1)
+        orig2 = _assign(o2, rng.choice([s for s in SLOTS if s != s1]))
+        k = rng.randint(0, 3)
+        placed2 = tuple(orig2[j] if j < k else None for j in range(3))
+        ctxs.append(ReviewerCtx(f"R{i}", (p1, orig2), (p1, placed2)))
+    rem = [
+        {"A": rng.randint(0, 30), "B": rng.randint(0, 30)},
+        {"A": rng.randint(0, 30), "B": rng.randint(0, 30)},
+    ]
+    return ctxs, rem
+
+
+def test_fast_lane_matches_regular_solver_exactly():
+    rng = random.Random(2024)
+    checked = 0
+    for _ in range(80):
+        ctxs, rem = _fast_random_case(rng)
+        general = solve(ctxs, rem)
+        fast = solve_fast(ctxs, rem)
+        assert general.feasible == fast.feasible
+        if general.feasible:
+            assert fast.plans == general.plans
+            assert (fast.changed_trays, fast.changed_cups) == (
+                general.changed_trays,
+                general.changed_cups,
+            )
+            assert fast.usage == general.usage
+            checked += 1
+    assert checked > 10
+
+
+def test_fast_lane_reports_round_two_shortage():
+    rows = fast_fixture()
+    body = fast_body(rows, [{"A": 0, "B": 0}, {"A": 8, "B": 9}])
+    data = client.post("/plan", json=body).json()
+    assert data["feasible"] is False
+    assert "第 2 轮余茶不足" in data["message"]
+    assert "需 A 9 杯、B 9 杯" in data["message"]
+    assert data["reviewers"] == []
+
+
+def test_fast_lane_reports_unbalanced_first_round():
+    rows = [(_assign(o1, 1), _assign(other(o1), 2)) for o1 in ["A"] * 3 + ["B"] * 3]
+    rem = [{"A": 0, "B": 0}, {"A": 9, "B": 9}]
+    ctxs = ctxs_from_body(fast_body(rows, rem))
+    result = solve_fast(ctxs, rem)
+    assert result.feasible is False
+    assert "第 1 轮异款杯位分布不均衡" in result.message
+
+
+def test_fast_lane_respects_frozen_round_two_cups():
+    rows = fast_fixture()
+    placed2 = [(rows[i][1][0], None, None) for i in range(6)]
+    body = fast_body(rows, [{"A": 0, "B": 0}, {"A": 99, "B": 99}], placed2)
+    data = client.post("/plan", json=body).json()
+    assert data["feasible"], data["message"]
+    check_plan_shape(data)
+    verify_usage(data)
+    for rv in data["reviewers"]:
+        assert rv["rounds"][1]["order"][0] == rv["placed"][1][0]
+
+
+def test_fast_lane_never_reuses_first_round_odd_slot():
+    rows = fast_fixture()
+    ctxs = ctxs_from_body(fast_body(rows, [{"A": 0, "B": 0}, {"A": 99, "B": 99}]))
+    result = solve_fast(ctxs, [{"A": 0, "B": 0}, {"A": 99, "B": 99}])
+    assert result.feasible
+    for s1, s2, _x in result.choices:
+        assert s1 != s2
+
+
+def test_fast_lane_infeasible_keeps_response_shape():
+    # round 2 frozen as A,A,A for one reviewer: cannot be "two same, one odd"
+    rows = fast_fixture()
+    body = fast_body(rows, [{"A": 0, "B": 0}, {"A": 99, "B": 99}])
+    body["reviewers"][0]["placed"][1] = ["A", "A", "A"]
+    data = client.post("/plan", json=body).json()
+    assert data["feasible"] is False
+    assert "同款" in data["message"]
+    assert data["reviewers"] == [] and data["usage"] == []
+    assert data["changed_trays"] == 0 and data["changed_poured_cups"] == 0
+
+
+def test_fast_lane_infeasible_skips_a_round_two_conflict():
+    # freeze round 2 so neither free slot can host the forced odd tea
+    rows = fast_fixture()
+    o2 = rows[0][1]
+    # reviewer 0's round-1 odd is A (slot 0), so round 2 is B-odd; freeze both
+    # non-slot-0 cups as B so slot 0 is the only legal odd slot, which is
+    # forbidden because round 1 put the odd cup there too
+    ctx = ReviewerCtx("R1", (rows[0][0], o2), (rows[0][0], ("B", None, None)))
+    others = ctxs_from_body(fast_body(rows, [{"A": 0, "B": 0}, {"A": 99, "B": 99}]))[1:]
+    result = solve_fast([ctx] + others, [{"A": 0, "B": 0}, {"A": 99, "B": 99}])
+    assert result.feasible is False
+    assert "R1" in result.message and "冲突" in result.message
+    assert result.plans == [] and result.usage == []
+
+
+def _odd(order):
+    return next(t for t in ("A", "B") if order.count(t) == 1)
+
+
+# --------------------------------------------------------------------------
+# concurrency: one solve per lane, fast lane never queues behind regular
+# --------------------------------------------------------------------------
+def test_lane_limits_and_independence(monkeypatch):
+    """A slow regular solve must not delay a fast request.
+
+    ``solve`` and ``solve_fast`` are wrapped so the test can observe how many
+    calls of each kind are in flight; the regular call is held on an event
+    until the fast request has finished.
+    """
+    import threading
+    import time
+
+    import app.main as main_mod
+
+    lock = threading.Lock()
+    state = {"regular": 0, "fast": 0, "regular_peak": 0, "fast_peak": 0}
+    release_regular = threading.Event()
+
+    real_solve = main_mod.solve
+    real_fast = main_mod.solve_fast
+
+    def slow_regular(ctxs, remaining):
+        with lock:
+            state["regular"] += 1
+            state["regular_peak"] = max(state["regular_peak"], state["regular"])
+        try:
+            release_regular.wait(timeout=10)
+            time.sleep(0.05)
+            return real_solve(ctxs, remaining)
+        finally:
+            with lock:
+                state["regular"] -= 1
+
+    def tracked_fast(ctxs, remaining):
+        with lock:
+            state["fast"] += 1
+            state["fast_peak"] = max(state["fast_peak"], state["fast"])
+        try:
+            time.sleep(0.05)
+            return real_fast(ctxs, remaining)
+        finally:
+            with lock:
+                state["fast"] -= 1
+
+    monkeypatch.setattr(main_mod, "solve", slow_regular)
+    monkeypatch.setattr(main_mod, "solve_fast", tracked_fast)
+
+    reg_body = payload(repeated(ORIG, 6), repeated(EMPTY, 6),
+                       [{"A": 99, "B": 99}, {"A": 99, "B": 99}])
+    rows = fast_fixture()
+    fast_req = fast_body(rows, [{"A": 0, "B": 0}, {"A": 9, "B": 9}])
+
+    results: dict[str, object] = {}
+
+    def run_regular(tag):
+        results[tag] = client.post("/plan", json=reg_body)
+
+    def run_fast(tag):
+        results[tag] = client.post("/plan", json=fast_req)
+
+    t1 = threading.Thread(target=run_regular, args=("reg1",))
+    t1.start()
+    # wait until the first regular solve is inside the lane
+    deadline = time.time() + 5
+    while state["regular"] < 1 and time.time() < deadline:
+        time.sleep(0.01)
+    assert state["regular"] == 1
+
+    t2 = threading.Thread(target=run_regular, args=("reg2",))
+    t2.start()
+    # let the second regular request queue behind the first
+    time.sleep(0.15)
+
+    t3 = threading.Thread(target=run_fast, args=("fast",))
+    t3.start()
+    t3.join(timeout=5)
+    # the fast request completed while the regular lane is still blocked
+    assert "fast" in results
+    assert results["fast"].json()["feasible"] is True
+    assert state["regular"] == 1, "regular lane must run one solve at a time"
+
+    release_regular.set()
+    t1.join(timeout=10)
+    t2.join(timeout=10)
+    assert results["reg1"].json()["feasible"] is True
+    assert results["reg2"].json()["feasible"] is True
+    assert state["regular_peak"] == 1
+    assert state["fast_peak"] == 1

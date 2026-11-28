@@ -108,6 +108,47 @@ class PlanRequest(BaseModel):
                         ],
                     },
                 },
+                {
+                    "summary": "快算：首轮已全部倒好，只排第二轮（可排）",
+                    "value": {
+                        "remaining": [{"A": 0, "B": 0}, {"A": 5, "B": 6}],
+                        "reviewers": [
+                            {
+                                "name": f"评审{i + 1}",
+                                "original": [list(orig[0]), list(orig[1])],
+                                "placed": [list(orig[0]), list(placed2)],
+                            }
+                            for i, (orig, placed2) in enumerate(
+                                [
+                                    (
+                                        (("A", "A", "B"), ("A", "B", "B")),
+                                        (None, None, None),
+                                    ),
+                                    (
+                                        (("A", "B", "A"), ("A", "B", "B")),
+                                        (None, "B", None),
+                                    ),
+                                    (
+                                        (("B", "A", "B"), ("B", "A", "A")),
+                                        (None, "A", "A"),
+                                    ),
+                                    (
+                                        (("B", "B", "A"), ("A", "B", "A")),
+                                        ("A", None, "A"),
+                                    ),
+                                    (
+                                        (("B", "A", "A"), ("B", "B", "A")),
+                                        ("B", "B", None),
+                                    ),
+                                    (
+                                        (("A", "B", "B"), ("A", "A", "B")),
+                                        (None, None, None),
+                                    ),
+                                ]
+                            )
+                        ],
+                    },
+                },
             ]
         }
     }
